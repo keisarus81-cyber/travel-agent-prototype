@@ -1,33 +1,40 @@
-from places import get_city_coordinates, get_places_near_city
+"""Manual integration smoke check. Run explicitly; never during test discovery."""
 
-city = input("Enter a city: ")
 
-print("\nLooking for city...")
+def main():
+    from places import get_city_coordinates, get_places_near_city
 
-location = get_city_coordinates(city)
+    city = input("Enter a city: ")
 
-if location is None:
-    print("City not found.")
+    print("\nLooking for city...")
 
-else:
-    print("\nFound:")
-    print(location["name"])
+    location = get_city_coordinates(city)
 
-    print("\nCoordinates:")
-    print(location["lat"], location["lon"])
+    if location is None:
+        print("City not found.")
 
-    print("\nLooking for places...")
+    else:
+        print("\nFound:")
+        print(location["name"])
 
-    places = get_places_near_city(
-        location["lat"],
-        location["lon"]
-    )
+        print("\nCoordinates:")
+        print(location["lat"], location["lon"])
 
-    print(f"\nFound {len(places)} places.\n")
+        print("\nLooking for places...")
 
-    for place in places[:15]:
-        print(
-            place["name"],
-            "-",
-            place["category"]
+        places = get_places_near_city(
+            location["lat"],
+            location["lon"]
         )
+
+        print(f"\nFound {len(places)} places.\n")
+
+        for place in places[:15]:
+            print(
+                place["name"],
+                "-",
+                place["category"]
+            )
+
+if __name__ == "__main__":
+    main()

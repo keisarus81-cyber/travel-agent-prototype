@@ -1,1217 +1,387 @@
-import math
-from datetime import date, timedelta
+"""VOYA Streamlit prototype. TripState is the sole itinerary source of truth."""
+from datetime import date, datetime, timedelta
+from copy import deepcopy
+import json
+from html import escape
 
 import folium
 import streamlit as st
-
 from streamlit_folium import st_folium
 
-from places import (
-    get_city_coordinates,
-    get_places_near_city
-)
-
-from routing import (
-    get_walking_route,
-    format_distance,
-    format_duration
-)
-
+from ai_planner import build_trip_context, plan_trip_with_ai
+from event_detector import detect_events, simulate_fact, weather_facts
+from learning import Feedback, record_feedback
+from places import get_city_coordinates, get_places_near_city
+from planning import apply_initial_assignments, create_initial_trip, demo_trip, normalize_places
+from routing import get_walking_route, format_distance, format_duration
+from trip_manager import apply_evaluation, evaluate, explain, undo
+from trip_models import (ActivityStatus, Autonomy, DecisionContext, Priority, TasteProfile,
+                         TripIntent, to_data, utcnow)
 from weather import get_weather_forecast
 
-from ai_planner import (
-    build_trip_context,
-    plan_trip_with_ai
-)
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_weather(lat, lon, days):
+    # Timestamp at retrieval, not on every rerender of cached data.
+    return weather_facts(get_weather_forecast(lat, lon, days=days))
 
-# ==================================================
-# הגדרות
-# ==================================================
 
-st.set_page_config(
-    page_title="AI Travel Agent",
-    page_icon="✈️",
-    layout="centered"
-)
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_route(coordinates):
+    return get_walking_route([{"lat": lat, "lon": lon} for lat, lon in coordinates])
 
-st.title("✈️ AI Travel Agent")
 
-st.caption(
-    "Prototype v0.10 — "
-    "Places + Routes + Weather + AI Infrastructure"
-)
+def install_trip(trip, places, location, facts, demo=False, message="Local planner"):
+    st.session_state.trip_instance = st.session_state.get("trip_instance", 0)+1
+    st.session_state.update(trip=trip, places=places, location=location, facts=facts,
+                            demo=demo, planning_message=message)
+    for key in ("evaluation", "undo_record"):
+        st.session_state.pop(key, None)
 
 
-# ==================================================
-# קטגוריות
-# ==================================================
-
-CATEGORY_MAP = {
-    "museum": "היסטוריה",
-    "gallery": "תרבות",
-    "park": "טבע",
-    "attraction": "אטרקציות"
-}
-
-
-def get_place_type(osm_category):
-
-    if osm_category in [
-        "museum",
-        "gallery"
-    ]:
-        return "indoor"
-
-    return "outdoor"
-
-
-# ==================================================
-# מרחק אווירי
-# ==================================================
-
-def calculate_distance(
-    lat1,
-    lon1,
-    lat2,
-    lon2
-):
-
-    radius = 6371
-
-    lat1 = math.radians(lat1)
-    lon1 = math.radians(lon1)
-
-    lat2 = math.radians(lat2)
-    lon2 = math.radians(lon2)
-
-    dlat = lat2 - lat1
-    dlon = lon2 - lon1
-
-    a = (
-        math.sin(dlat / 2) ** 2
-        + math.cos(lat1)
-        * math.cos(lat2)
-        * math.sin(dlon / 2) ** 2
-    )
-
-    c = 2 * math.atan2(
-        math.sqrt(a),
-        math.sqrt(1 - a)
-    )
-
-    return radius * c
-
-
-# ==================================================
-# ניקוי המקומות
-# ==================================================
-
-def prepare_places(
-    raw_places,
-    city_lat,
-    city_lon
-):
-
-    places = []
-    used_names = set()
-
-    for place in raw_places:
-
-        if (
-            place["lat"] is None
-            or place["lon"] is None
-        ):
-            continue
-
-        if place["name"] in used_names:
-            continue
-
-        used_names.add(
-            place["name"]
-        )
-
-        category = CATEGORY_MAP.get(
-            place["category"],
-            "אטרקציות"
-        )
-
-        distance = calculate_distance(
-            city_lat,
-            city_lon,
-            place["lat"],
-            place["lon"]
-        )
-
-        places.append({
-            "name": place["name"],
-            "category": category,
-            "osm_category": place["category"],
-            "type": get_place_type(
-                place["category"]
-            ),
-            "lat": place["lat"],
-            "lon": place["lon"],
-            "distance": distance
-        })
-
-    places.sort(
-        key=lambda x: x["distance"]
-    )
-
-    return places
-
-
-# ==================================================
-# שעות
-# ==================================================
-
-def get_time_slots(pace):
-
-    if pace == "רגוע":
-
-        return [
-            "10:00",
-            "14:00",
-            "18:00"
-        ]
-
-    if pace == "מאוזן":
-
-        return [
-            "09:30",
-            "12:00",
-            "15:30",
-            "19:00"
-        ]
-
-    return [
-        "09:00",
-        "11:00",
-        "13:30",
-        "16:00",
-        "19:00"
-    ]
-
-
-# ==================================================
-# מנוע התכנון הנוכחי
-# ==================================================
-
-def create_trip(
-    real_places,
-    number_of_days,
-    interests,
-    pace
-):
-
-    if interests:
-
-        filtered_places = [
-            place
-            for place in real_places
-            if place["category"]
-            in interests
-        ]
-
-        if not filtered_places:
-            filtered_places = (
-                real_places.copy()
-            )
-
-    else:
-
-        filtered_places = (
-            real_places.copy()
-        )
-
-    remaining_places = (
-        filtered_places.copy()
-    )
-
-    time_slots = (
-        get_time_slots(pace)
-    )
-
-    trip = []
-
-    activity_id = 1
-
-
-    for day_number in range(
-        1,
-        number_of_days + 1
-    ):
-
-        if not remaining_places:
-            break
-
-        activities = []
-
-
-        # הפעילות הראשונה
-        current_place = (
-            remaining_places.pop(0)
-        )
-
-
-        for slot_index, time in enumerate(
-            time_slots
-        ):
-
-            # מהפעילות השנייה:
-            # בוחרים את המקום הקרוב ביותר
-            # בקו אווירי למקום הקודם.
-
-            if slot_index > 0:
-
-                if not remaining_places:
-                    break
-
-                current_place = min(
-                    remaining_places,
-                    key=lambda place:
-                    calculate_distance(
-                        current_place["lat"],
-                        current_place["lon"],
-                        place["lat"],
-                        place["lon"]
-                    )
-                )
-
-                remaining_places.remove(
-                    current_place
-                )
-
-
-            activities.append({
-                "id": activity_id,
-                "start_time": time,
-                "name": current_place["name"],
-                "category": current_place[
-                    "category"
-                ],
-                "type": current_place["type"],
-                "distance": current_place[
-                    "distance"
-                ],
-                "lat": current_place["lat"],
-                "lon": current_place["lon"],
-                "locked": False,
-                "source": "OpenStreetMap"
-            })
-
-            activity_id += 1
-
-
-        trip.append({
-            "day": day_number,
-            "activities": activities
-        })
-
-
-    return trip
-
-
-# ==================================================
-# Cache למסלולי הליכה
-# ==================================================
-
-@st.cache_data(
-    show_spinner=False,
-    ttl=3600
-)
-def load_walking_route(
-    activity_coordinates
-):
-
-    activities = [
-        {
-            "lat": lat,
-            "lon": lon
-        }
-        for lat, lon
-        in activity_coordinates
-    ]
-
-    return get_walking_route(
-        activities
-    )
-
-
-# ==================================================
-# Cache למזג אוויר
-# ==================================================
-
-@st.cache_data(
-    show_spinner=False,
-    ttl=1800
-)
-def load_weather_forecast(
-    latitude,
-    longitude,
-    forecast_days
-):
-
-    return get_weather_forecast(
-        latitude,
-        longitude,
-        days=forecast_days
-    )
-
-
-def get_weather_icon(weather_code):
-
-    if weather_code == 0:
-        return "☀️"
-
-    if weather_code in [1, 2]:
-        return "🌤️"
-
-    if weather_code == 3:
-        return "☁️"
-
-    if weather_code in [45, 48]:
-        return "🌫️"
-
-    if weather_code in [
-        51, 53, 55,
-        61, 63, 65,
-        80, 81, 82
-    ]:
-        return "🌧️"
-
-    if weather_code in [71, 73, 75]:
-        return "❄️"
-
-    if weather_code in [95, 96, 99]:
-        return "⛈️"
-
-    return "🌡️"
-
-
-# ==================================================
-# יצירת המפה
-# ==================================================
-
-def create_day_map(
-    activities,
-    walking_route
-):
-
-    if not activities:
-        return None
-
-
-    center_lat = sum(
-        activity["lat"]
-        for activity in activities
-    ) / len(activities)
-
-    center_lon = sum(
-        activity["lon"]
-        for activity in activities
-    ) / len(activities)
-
-
-    day_map = folium.Map(
-        location=[
-            center_lat,
-            center_lon
-        ],
-        zoom_start=14,
-        tiles="OpenStreetMap",
-        control_scale=True
-    )
-
-
-    # ==================================================
-    # המסלול האמיתי ברחובות
-    # ==================================================
-
-    if walking_route:
-
-        route_points = (
-            walking_route[
-                "route_points"
-            ]
-        )
-
-        folium.PolyLine(
-            route_points,
-            weight=5,
-            opacity=0.85,
-            tooltip="מסלול הליכה"
-        ).add_to(day_map)
-
-
-    # ==================================================
-    # סימוני הפעילויות
-    # ==================================================
-
-    for index, activity in enumerate(
-        activities,
-        start=1
-    ):
-
-        number_icon = folium.DivIcon(
-            html=f"""
-            <div style="
-                width:34px;
-                height:34px;
-                border-radius:50%;
-                background:#2563eb;
-                color:white;
-                display:flex;
-                align-items:center;
-                justify-content:center;
-                font-size:16px;
-                font-weight:bold;
-                border:3px solid white;
-                box-shadow:
-                    0px 1px 5px
-                    rgba(0,0,0,0.45);
-            ">
-                {index}
-            </div>
-            """
-        )
-
-
-        popup = folium.Popup(
-            f"""
-            <b>
-                {index}.
-                {activity['name']}
-            </b>
-            <br>
-
-            שעה:
-            {activity['start_time']}
-            <br>
-
-            קטגוריה:
-            {activity['category']}
-            """,
-            max_width=300
-        )
-
-
-        folium.Marker(
-            location=[
-                activity["lat"],
-                activity["lon"]
-            ],
-            tooltip=(
-                f"{index}. "
-                f"{activity['name']}"
-            ),
-            popup=popup,
-            icon=number_icon
-        ).add_to(day_map)
-
-
-    # ==================================================
-    # התאמת המפה לכל המסלול
-    # ==================================================
-
-    if walking_route:
-
-        day_map.fit_bounds(
-            walking_route[
-                "route_points"
-            ],
-            padding=(30, 30)
-        )
-
-    else:
-
-        points = [
-            [
-                activity["lat"],
-                activity["lon"]
-            ]
-            for activity
-            in activities
-        ]
-
-        day_map.fit_bounds(
-            points,
-            padding=(30, 30)
-        )
-
-
-    return day_map
-
-
-# ==================================================
-# ממשק
-# ==================================================
-
-destination = st.text_input(
-    "לאן אתם טסים?",
-    placeholder="לדוגמה: Rome"
-)
-
-
-start_date = st.date_input(
-    "מתי הטיול מתחיל?",
-    value=date.today(),
-    min_value=date.today(),
-    format="DD/MM/YYYY"
-)
-
-
-days = st.number_input(
-    "לכמה ימים?",
-    min_value=1,
-    max_value=14,
-    value=3
-)
-
-
-travelers = st.number_input(
-    "כמה אנשים נוסעים?",
-    min_value=1,
-    max_value=20,
-    value=2
-)
-
-
-budget = st.selectbox(
-    "מה רמת התקציב?",
-    [
-        "נמוך",
-        "בינוני",
-        "גבוה"
-    ]
-)
-
-
-pace = st.selectbox(
-    "איזה קצב טיול אתם אוהבים?",
-    [
-        "רגוע",
-        "מאוזן",
-        "עמוס"
-    ]
-)
-
-
-interests = st.multiselect(
-    "מה מעניין אתכם?",
-    [
-        "היסטוריה",
-        "תרבות",
-        "טבע",
-        "אטרקציות"
-    ]
-)
-
-
-notes = st.text_area(
-    "משהו נוסף שחשוב שנדע?"
-)
-
-
-# ==================================================
-# בניית הטיול
-# ==================================================
-
-if st.button(
-    "✨ בנה לי טיול",
-    type="primary"
-):
-
-    if not destination:
-
-        st.warning(
-            "צריך לכתוב יעד קודם."
-        )
-
-    else:
-
-        try:
-
-            with st.spinner(
-                "מחפש מקומות ובונה מסלול..."
-            ):
-
-                location = (
-                    get_city_coordinates(
-                        destination
-                    )
-                )
-
-
-                if location is None:
-
-                    st.error(
-                        "לא הצלחתי למצוא "
-                        "את היעד."
-                    )
-
-                else:
-
-                    raw_places = (
-                        get_places_near_city(
-                            location["lat"],
-                            location["lon"]
-                        )
-                    )
-
-
-                    real_places = (
-                        prepare_places(
-                            raw_places,
-                            location["lat"],
-                            location["lon"]
-                        )
-                    )
-
-
-                    if not real_places:
-
-                        st.error(
-                            "לא נמצאו "
-                            "מספיק מקומות."
-                        )
-
-                    else:
-
-                        trip = create_trip(
-                            real_places,
-                            days,
-                            interests,
-                            pace
-                        )
-
-
-                        st.session_state[
-                            "location"
-                        ] = location
-
-                        st.session_state[
-                            "real_places"
-                        ] = real_places
-
-                        st.session_state[
-                            "trip"
-                        ] = trip
-
-                        st.session_state[
-                            "trip_info"
-                        ] = {
-                            "destination":
-                            destination,
-
-                            "start_date":
-                            start_date,
-
-                            "days":
-                            days,
-
-                            "travelers":
-                            travelers,
-
-                            "budget":
-                            budget,
-
-                            "pace":
-                            pace,
-
-                            "interests":
-                            interests,
-
-                            "notes":
-                            notes
-                        }
-
-
-        except Exception as error:
-
-            st.error(
-                f"שגיאה: {error}"
-            )
-
-
-# ==================================================
-# הצגת הטיול
-# ==================================================
-
-if "trip" in st.session_state:
-
-    st.divider()
-
-    info = (
-        st.session_state[
-            "trip_info"
-        ]
-    )
-
-    location = (
-        st.session_state[
-            "location"
-        ]
-    )
-
-
-    st.header(
-        f"הטיול שלכם ל-"
-        f"{info['destination']} 🌍"
-    )
-
-
-    st.caption(
-        f"זוהה כ: "
-        f"{location['name']}"
-    )
-
-
-    st.write(
-        f"👥 {info['travelers']} נוסעים | "
-        f"💰 תקציב {info['budget']} | "
-        f"🚶 קצב {info['pace']}"
-    )
-
-
-    st.info(
-        "המקומות והמיקומים אמיתיים. "
-        "גם מסלולי ההליכה וזמני ההליכה "
-        "מחושבים עכשיו לפי רשת הרחובות. "
-        "מזג האוויר מגיע מתחזית חיה. "
-        "שעות פתיחה ומחירים עדיין לא מחוברים."
-    )
-
-
-    # ==================================================
-    # תחזית מזג אוויר לטיול
-    # ==================================================
-
-    today = date.today()
-
-    days_until_trip = (
-        info["start_date"] - today
-    ).days
-
-    forecast_days_needed = min(
-        16,
-        max(
-            1,
-            days_until_trip + info["days"]
-        )
-    )
-
-    weather_forecast = []
-
+def apply_selected(evaluation, approved=False):
     try:
-
-        with st.spinner(
-            "טוען תחזית מזג אוויר..."
-        ):
-
-            weather_forecast = (
-                load_weather_forecast(
-                    location["lat"],
-                    location["lon"],
-                    forecast_days_needed
-                )
-            )
-
-    except Exception:
-
-        weather_forecast = []
+        trip, record = apply_evaluation(st.session_state.trip, evaluation, approved)
+        st.session_state.trip = trip
+        st.session_state.undo_record = record
+        if approved:
+            record_feedback(st.session_state.taste, Feedback(record.candidate_id, "accepted",
+                context={"event": evaluation.context.event.event_type, "simulated": evaluation.context.event.simulated}))
+    except ValueError as error:
+        st.error(str(error))
+        return False
+    return True
 
 
-    weather_by_date = {
-        weather_day["date"]: weather_day
-        for weather_day in weather_forecast
-    }
+def run_event(event, facts, use_ai):
+    context = DecisionContext(st.session_state.trip, st.session_state.taste,
+                              st.session_state.places, facts, event)
+    with st.spinner("Comparing local changes…"):
+        evaluation = evaluate(context, use_ai)
+    st.session_state.evaluation = evaluation
+    if evaluation.autonomy.decision == Autonomy.AUTO:
+        apply_selected(evaluation)
 
 
-    # ==================================================
-    # הכנת מידע אמיתי עבור שכבת ה-AI
-    # ==================================================
-
-    ai_context = build_trip_context(
-        destination=info["destination"],
-        number_of_days=info["days"],
-        travelers=info["travelers"],
-        budget=info["budget"],
-        pace=info["pace"],
-        interests=info["interests"],
-        notes=info["notes"],
-        places=st.session_state[
-            "real_places"
-        ],
-        weather=weather_forecast
-    )
-
-
-    ai_result = plan_trip_with_ai(
-        ai_context
-    )
-
-
-    st.session_state[
-        "ai_context"
-    ] = ai_context
-
-    st.session_state[
-        "ai_result"
-    ] = ai_result
-
-
-    with st.expander(
-        "🤖 מצב תשתית ה-AI",
-        expanded=False
-    ):
-
-        if (
-            ai_result["status"]
-            == "not_connected"
-        ):
-
-            st.success(
-                "התשתית מוכנה. "
-                "המידע מהאתר כבר מגיע "
-                "ל-ai_planner.py, אבל עדיין "
-                "לא חיברנו ספק AI אמיתי."
-            )
-
-        elif (
-            ai_result["status"]
-            == "error"
-        ):
-
-            st.error(
-                ai_result["message"]
-            )
-
-        else:
-
-            st.info(
-                ai_result["message"]
-            )
-
-
-        st.caption(
-            f"הועברו לתשתית ה-AI: "
-            f"{len(ai_context['places'])} מקומות, "
-            f"{len(ai_context['weather'])} ימי תחזית."
-        )
+def show_evaluation():
+    evaluation = st.session_state.get("evaluation")
+    if not evaluation:
+        return
+    st.subheader("EVENT DETECTED")
+    st.write(evaluation.context.event.description)
+    if evaluation.context.event.simulated:
+        st.warning("SIMULATED observation — not a live-world report. Changes affect only this session itinerary.")
+    st.caption(evaluation.generation_message)
+    st.subheader("OPTIONS CONSIDERED")
+    rows = [{"Option": o.candidate.candidate_id, "Action": o.candidate.action_type.value,
+             "Valid": o.valid, "Score": o.score if o.valid else None,
+             "Disruption": o.breakdown.get("disruption_penalty"),
+             "Details": "; ".join(o.reasons)} for o in evaluation.decision.options]
+    st.dataframe(rows, hide_index=True, width="stretch")
+    with st.expander("Full scoring and proposed patches"):
+        st.json(to_data(evaluation.decision))
+    st.subheader("SELECTED CHANGE")
+    selected = evaluation.decision.selected
+    st.write(selected.candidate.action_type.value if selected else "No feasible safe change")
+    if selected:
+        for change in selected.candidate.proposed_changes:
+            before = next(a for a in evaluation.context.trip.itinerary if a.id == change.activity_id)
+            name = st.session_state.places[change.replacement_place_id].name if change.replacement_place_id else before.name
+            st.write(f"{before.name} · day {before.day}, {before.start_time} → "
+                     f"{name} · day {change.day or before.day}, {change.start_time or before.start_time}")
+    st.subheader("WHY")
+    explanation = explain(evaluation)
+    st.write(" ".join(evaluation.decision.reasons))
+    if selected:
+        st.write("Unchanged activities: " + (", ".join(explanation["unchanged_activity_ids"]) or "none"))
+        st.caption(f"Observation confidence: {explanation['confidence']:.0%}. "
+                   "This is not a guarantee of venue availability or model accuracy.")
+        if explanation["assumptions"]:
+            st.write("Assumptions: " + " ".join(explanation["assumptions"]))
+    with st.expander("Facts, provenance and explanation"):
+        st.json(to_data(explanation))
+    st.subheader(f"AUTONOMY DECISION: {evaluation.autonomy.decision.value}")
+    st.write(evaluation.autonomy.reason)
+    stale = st.session_state.trip != evaluation.context.trip and not evaluation.applied
+    if stale:
+        st.warning("Trip changed. Evaluate the event again before applying this proposal.")
+    if evaluation.applied:
+        st.success("Applied to TripState. Itinerary and map use this same state. Undo is available until another edit.")
+    elif evaluation.dismissed:
+        st.info("Proposal rejected; the itinerary is unchanged.")
+    elif evaluation.autonomy.decision == Autonomy.ASK and not stale:
+        yes, no = st.columns(2)
+        if yes.button("Approve selected change", type="primary"):
+            if apply_selected(evaluation, approved=True):
+                st.rerun()
+        if no.button("Reject selected change"):
+            evaluation.dismissed = True
+            record_feedback(st.session_state.taste, Feedback(selected.candidate.candidate_id, "rejected",
+                context={"event": evaluation.context.event.event_type, "simulated": evaluation.context.event.simulated}))
+            st.rerun()
+    with st.form("decision_feedback"):
+        rating = st.slider("Decision rating", 1, 5, 3)
+        comment = st.text_input("Feedback comment")
+        if st.form_submit_button("Save feedback"):
+            record_feedback(st.session_state.taste, Feedback(selected.candidate.candidate_id if selected else "blocked",
+                "rating", comment, rating, {"simulated": evaluation.context.event.simulated}))
+            st.success("Evidence saved for this session. Long-term preferences have not been inferred or rewritten.")
 
 
-    # ==================================================
-    # ימים
-    # ==================================================
+def main():
+    st.set_page_config(page_title="VOYA · Adaptive Trip Manager", page_icon="🧭", layout="wide")
+    st.title("VOYA")
+    st.caption("Adaptive + Autonomous Trip Manager · Small changes. Protected priorities.")
+    if "taste" not in st.session_state:
+        st.session_state.taste = TasteProfile()
+    categories = ["museum", "gallery", "park", "attraction"]
+    with st.sidebar:
+        st.header("Long-term taste")
+        st.caption("Session profile. Current trip preferences take precedence.")
+        taste = st.session_state.taste
+        with st.form("taste_form"):
+            preferred = st.multiselect("Usual interests", categories, default=taste.preferred_categories)
+            typical_budget = st.selectbox("Usual budget", ["low", "medium", "high"], index=["low", "medium", "high"].index(taste.typical_budget))
+            typical_pace = st.selectbox("Usual pace", ["relaxed", "balanced", "busy"], index=["relaxed", "balanced", "busy"].index(taste.preferred_pace))
+            tolerance = st.number_input("Usual walking tolerance (km/day)", 0.0, 30.0, taste.walking_tolerance_km)
+            food = st.text_input("Food preferences", value=", ".join(taste.food_preferences))
+            local = st.selectbox("Local vs touristy", ["unspecified", "local", "touristy"], index=["unspecified", "local", "touristy"].index(taste.local_preference))
+            crowds = st.selectbox("Crowd preference", ["unspecified", "quiet", "lively"], index=["unspecified", "quiet", "lively"].index(taste.crowd_preference))
+            if st.form_submit_button("Save taste"):
+                taste.preferred_categories, taste.typical_budget, taste.preferred_pace = preferred, typical_budget, typical_pace
+                taste.walking_tolerance_km, taste.food_preferences = tolerance, [x.strip() for x in food.split(",") if x.strip()]
+                taste.local_preference, taste.crowd_preference = local, crowds
+                st.session_state.pop("evaluation", None)
+                st.success("Taste saved.")
+        st.caption(f"{len(taste.evidence)} feedback records. Preferences change only through your edits.")
+        use_ai = st.checkbox("Use OpenAI for planning and options", value=False)
+        st.caption("Sends supplied trip context on explicit build/evaluate actions. Falls back locally if unavailable.")
+        if st.button("Load offline demo"):
+            trip, demo_places = demo_trip()
+            install_trip(trip, demo_places, {"lat": 41.90, "lon": 12.48}, [], True, "Synthetic demo; no APIs called.")
+            st.rerun()
 
-    for day in (
-        st.session_state[
-            "trip"
-        ]
-    ):
-
-        trip_date = (
-            info["start_date"]
-            + timedelta(
-                days=day["day"] - 1
-            )
-        )
-
-        date_text = (
-            trip_date.strftime(
-                "%d/%m/%Y"
-            )
-        )
-
-        with st.expander(
-            f"📅 יום {day['day']} — {date_text}",
-            expanded=True
-        ):
-
-            activities = (
-                day["activities"]
-            )
-
-
-            weather_day = weather_by_date.get(
-                trip_date.isoformat()
-            )
-
-
-            if weather_day:
-
-                weather_icon = get_weather_icon(
-                    weather_day[
-                        "weather_code"
-                    ]
-                )
-
-                st.write(
-                    f"### {weather_icon} "
-                    f"{weather_day['description']}"
-                )
-
-                weather_col1, weather_col2, weather_col3 = (
-                    st.columns(3)
-                )
-
-                with weather_col1:
-
-                    st.metric(
-                        "🌡️ טמפרטורה",
-                        (
-                            f"{weather_day['min_temp']:.0f}°"
-                            f"–"
-                            f"{weather_day['max_temp']:.0f}°"
-                        )
-                    )
-
-                with weather_col2:
-
-                    st.metric(
-                        "🌧️ סיכוי לגשם",
-                        (
-                            f"{weather_day['rain_probability']}%"
-                        )
-                    )
-
-                with weather_col3:
-
-                    st.metric(
-                        "💧 משקעים",
-                        (
-                            f"{weather_day['precipitation']:.1f} מ״מ"
-                        )
-                    )
-
-                if (
-                    weather_day[
-                        "rain_probability"
-                    ] >= 50
-                    and any(
-                        activity["type"]
-                        == "outdoor"
-                        for activity
-                        in activities
-                    )
-                ):
-
-                    st.warning(
-                        "יש סיכוי משמעותי לגשם "
-                        "וביום הזה מתוכננות גם "
-                        "פעילויות בחוץ. "
-                        "בשלב הבא נוכל להשתמש בזה "
-                        "כדי להציע שינוי במסלול."
-                    )
-
-            else:
-
-                st.info(
-                    "אין כרגע תחזית זמינה "
-                    "לתאריך הזה. תחזית מזג "
-                    "האוויר של הפרוטוטייפ "
-                    "זמינה רק לטווח הקרוב."
-                )
-
-
-            if not activities:
-                continue
-
-
-            # ==================================================
-            # קבלת מסלול הליכה אמיתי
-            # ==================================================
-
-            coordinates = tuple(
-                (
-                    activity["lat"],
-                    activity["lon"]
-                )
-                for activity
-                in activities
-            )
-
-
-            walking_route = None
-
-
-            if len(activities) >= 2:
-
+    with st.expander("Plan a trip", expanded="trip" not in st.session_state):
+        with st.form("setup"):
+            destination = st.text_input("Destination", placeholder="Rome")
+            start = st.date_input("Start date", min_value=date.today(), value=date.today())
+            days = st.number_input("Number of days", 1, 14, 3)
+            travelers = st.number_input("Travelers", 1, 20, 2)
+            budget = st.selectbox("Trip budget", ["low", "medium", "high"], index=["low", "medium", "high"].index(taste.typical_budget))
+            pace = st.selectbox("Trip pace", ["relaxed", "balanced", "busy"], index=["relaxed", "balanced", "busy"].index(taste.preferred_pace))
+            interests = st.multiselect("Trip interests (empty uses taste)", categories)
+            notes = st.text_area("Trip notes")
+            low_walking = st.checkbox("Minimize walking")
+            strict_budget = st.checkbox("Strict budget")
+            family = st.checkbox("Family trip")
+            romantic = st.checkbox("Romantic trip")
+            food_priority = st.checkbox("Food priority")
+            if st.form_submit_button("Find real places", type="primary"):
                 try:
-
-                    with st.spinner(
-                        "מחשב מסלול הליכה..."
-                    ):
-
-                        walking_route = (
-                            load_walking_route(
-                                coordinates
-                            )
-                        )
-
-                except Exception as error:
-
-                    st.warning(
-                        "לא הצלחתי כרגע "
-                        "לקבל מסלול הליכה."
-                    )
-
-
-            legs = []
-
-            if walking_route:
-
-                legs = walking_route[
-                    "legs"
-                ]
-
-
-            # ==================================================
-            # הצגת הפעילויות
-            # ==================================================
-
-            for index, activity in enumerate(
-                activities,
-                start=1
-            ):
-
-                col1, col2 = (
-                    st.columns(
-                        [4, 1]
-                    )
-                )
-
-
-                with col1:
-
-                    if (
-                        activity["type"]
-                        == "indoor"
-                    ):
-                        icon = "🏠"
-                    else:
-                        icon = "☀️"
-
-
-                    if activity["locked"]:
-                        lock_icon = "🔒"
-                    else:
-                        lock_icon = ""
-
-
-                    st.write(
-                        f"**{index}. "
-                        f"{activity['start_time']}** "
-                        f"— {activity['name']} "
-                        f"{icon} "
-                        f"{lock_icon}"
-                    )
-
-
-                    st.caption(
-                        f"🏷️ "
-                        f"{activity['category']} | "
-                        f"מקור: "
-                        f"{activity['source']}"
-                    )
-
-
-                    # ==========================================
-                    # זמן הליכה מהפעילות הקודמת
-                    # ==========================================
-
-                    if (
-                        index > 1
-                        and
-                        len(legs)
-                        >= index - 1
-                    ):
-
-                        leg = legs[
-                            index - 2
-                        ]
-
-
-                        st.write(
-                            "🚶 מהפעילות הקודמת: "
-                            f"**"
-                            f"{format_duration(leg['duration_s'])}"
-                            f"**"
-                            " · "
-                            f"{format_distance(leg['distance_m'])}"
-                        )
-
-
-                with col2:
-
-                    button_text = (
-                        "פתח"
-                        if activity["locked"]
-                        else "נעל"
-                    )
-
-
-                    if st.button(
-                        button_text,
-                        key=(
-                            f"lock_"
-                            f"{activity['id']}"
-                        )
-                    ):
-
-                        activity[
-                            "locked"
-                        ] = (
-                            not activity[
-                                "locked"
-                            ]
-                        )
-
+                    if not destination.strip():
+                        raise ValueError("Enter a destination")
+                    with st.spinner("Finding the destination and real places…"):
+                        location = get_city_coordinates(destination.strip())
+                        if not location:
+                            raise ValueError("Destination not found")
+                        real_places = normalize_places(get_places_near_city(location["lat"], location["lon"]))
+                        if not real_places:
+                            raise ValueError("No usable places returned")
+                    intent = TripIntent(destination.strip(), start, days, travelers, budget, pace, interests, notes,
+                                        low_walking, romantic, family, food_priority, strict_budget)
+                    st.session_state.discovery = (intent, real_places, location)
+                except ValueError as error:
+                    st.error(str(error))
+                except Exception:
+                    st.error("Place service unavailable. Retry later or load the offline demo.")
+        if "discovery" in st.session_state:
+            saved_intent, found, location = st.session_state.discovery
+            intent = deepcopy(saved_intent)
+            st.write(f"{len(found)} places near {location['name']}. Choose must-dos before building.")
+            with st.form("build"):
+                must = st.multiselect("Must-do places", list(found), format_func=lambda pid: found[pid].name)
+                avoid = st.multiselect("Places to avoid", list(found), format_func=lambda pid: found[pid].name)
+                if st.form_submit_button("Build itinerary"):
+                    try:
+                        intent.must_do_place_ids, intent.avoid_place_ids = must, avoid
+                        trip = create_initial_trip(intent, taste, found, (location["lat"], location["lon"]))
+                        horizon = min(16, max(1, (intent.start_date-date.today()).days+intent.number_of_days))
+                        try:
+                            facts = load_weather(location["lat"], location["lon"], horizon)
+                        except Exception:
+                            facts = []
+                        message = "Local planning: interests and proximity, with fixed draft slots."
+                        if use_ai:
+                            context = build_trip_context(intent.destination, intent.number_of_days, intent.travelers,
+                                intent.budget, intent.pace, intent.interests, intent.notes, found, facts,
+                                intent=intent, taste=taste, slots=trip.itinerary)
+                            with st.spinner("Requesting initial place assignments…"):
+                                result = plan_trip_with_ai(context)
+                            message = result["message"]
+                            if result["plan"] is not None:
+                                try:
+                                    trip = apply_initial_assignments(trip, found, result["plan"])
+                                    message = "AI place assignments validated and stored in TripState."
+                                except ValueError:
+                                    message = "AI assignments failed validation; the local itinerary was retained."
+                        install_trip(trip, found, location, facts, False, message)
                         st.rerun()
+                    except ValueError as error:
+                        st.error(str(error))
+
+    if "trip" not in st.session_state:
+        st.info("Find real places to start, or load the offline demo to exercise the decision engine.")
+        return
+    trip, places = st.session_state.trip, st.session_state.places
+    st.header(f"Your trip · {trip.intent.destination}")
+    st.caption(st.session_state.planning_message)
+    if st.session_state.demo:
+        st.warning("DEMO: all venue records and reservation flags are synthetic examples.")
+    st.info("Draft times and durations are planning choices. Opening hours, prices and availability are unknown. "
+            "Indoor/outdoor labels from real POIs are category heuristics. No bookings or payments are performed.")
+
+    with st.expander("Current trip state"):
+        with st.form("live_state"):
+            current_day = st.number_input("Current day", 1, trip.intent.number_of_days, trip.current_day)
+            current_time = st.time_input("Local trip time", value=datetime.strptime(trip.current_time, "%H:%M").time())
+            free_time = st.number_input("Free time (minutes)", 0, 720, trip.free_time_minutes)
+            budget_known = st.checkbox("Remaining budget is known", value=trip.remaining_budget is not None)
+            remaining_budget = st.number_input("Remaining budget (trip currency)", 0.0, value=float(trip.remaining_budget or 0))
+            latitude = st.number_input("Current latitude", -90.0, 90.0, float((trip.current_location or (0, 0))[0]), format="%.6f")
+            longitude = st.number_input("Current longitude", -180.0, 180.0, float((trip.current_location or (0, 0))[1]), format="%.6f")
+            if st.form_submit_button("Update trip state"):
+                trip.current_day, trip.current_time = current_day, current_time.strftime("%H:%M")
+                trip.free_time_minutes, trip.remaining_budget = free_time, remaining_budget if budget_known else None
+                trip.current_location = (latitude, longitude)
+                trip.revision += 1
+                st.rerun()
+        st.caption(f"Completed: {len(trip.completed_activities)} · Skipped: {len(trip.skipped_activities)} · Remaining: {len(trip.remaining_activities)}")
+        st.download_button("Export trip state", data=json.dumps(to_data(trip), indent=2), file_name="voya_trip.json")
+
+    with st.expander("Developer panel · Simulate an event", expanded=True):
+        planned = trip.remaining_activities
+        if planned:
+            activity_id = st.selectbox("Affected activity", [a.id for a in planned],
+                format_func=lambda aid: next(f"{a.name} (day {a.day})" for a in planned if a.id == aid))
+            kind = st.selectbox("Event scenario", ["heavy_rain", "closure", "delay", "small_delay", "free_time", "small_weather_change"],
+                format_func=lambda k: {"heavy_rain": "Simulate heavy rain", "closure": "Simulate activity closure",
+                    "delay": "Simulate 45 minute delay", "free_time": "Simulate free time",
+                    "small_delay": "Simulate 20 minute delay (AUTO example)",
+                    "small_weather_change": "Simulate small weather change"}[k])
+            if st.button("Simulate and evaluate"):
+                fact = simulate_fact(trip, activity_id, kind)
+                # Simulation observations are isolated from the stored live-world snapshot.
+                facts = [fact]
+                events = detect_events(trip, places, facts)
+                if events:
+                    run_event(events[0], facts, use_ai)
+                    st.rerun()
+                else:
+                    st.info("No relevant event for this activity (for example, indoor exposure or an elapsed day).")
+
+    if not st.session_state.demo and st.button("Refresh live weather"):
+        load_weather.clear()
+        location = st.session_state.location
+        horizon = min(16, max(1, (trip.intent.start_date-date.today()).days+trip.intent.number_of_days))
+        try:
+            st.session_state.facts = load_weather(location["lat"], location["lon"], horizon)
+            st.session_state.pop("evaluation", None)
+            st.rerun()
+        except Exception:
+            st.warning("Weather unavailable; no new live facts added.")
+    live_events = detect_events(trip, places, st.session_state.facts)
+    if live_events:
+        with st.expander("Live weather events"):
+            selected_event = st.selectbox("Detected issue", range(len(live_events)),
+                                          format_func=lambda i: live_events[i].description)
+            if st.button("Evaluate live event"):
+                run_event(live_events[selected_event], st.session_state.facts, use_ai)
+                st.rerun()
+    show_evaluation()
+    if "undo_record" in st.session_state and st.button("Undo last change"):
+        try:
+            record = st.session_state.undo_record
+            st.session_state.trip = undo(trip, record)
+            record_feedback(taste, Feedback(record.candidate_id, "undone"))
+            st.session_state.pop("undo_record")
+            st.session_state.pop("evaluation", None)
+            st.rerun()
+        except ValueError as error:
+            st.error(str(error))
+
+    show_maps = st.checkbox("Show day maps", value=False)
+    show_routes = st.checkbox("Load real walking routes", value=False, disabled=st.session_state.demo)
+    for day in range(1, trip.intent.number_of_days+1):
+        day_date = trip.intent.start_date+timedelta(days=day-1)
+        with st.expander(f"Day {day} · {day_date:%d %b %Y}", expanded=True):
+            forecast = next((f for f in st.session_state.facts if f.fact_type == "weather"
+                             and f.value.get("date") == day_date.isoformat() and f.is_fresh(utcnow())), None)
+            if forecast:
+                v = forecast.value
+                st.write(f"{v.get('description', 'Forecast')} · {v.get('min_temp', '?')}–{v.get('max_temp', '?')}°C · rain {v.get('rain_probability', '?')}%")
+                st.caption(f"{forecast.source} · observed {forecast.observed_at:%H:%M UTC}")
+            else:
+                st.caption("No fresh weather forecast for this date.")
+            activities = sorted((a for a in trip.itinerary if a.day == day), key=lambda a: a.start_time)
+            if not activities:
+                st.write("No activities scheduled.")
+            for a in activities:
+                st.write(f"**{a.start_time} · {a.name}** · {a.duration} min · {a.state.value}")
+                st.caption(f"{a.id} · {a.category} · {places[a.place_id].source} · {a.reason}")
+                with st.expander(f"Importance and controls · {a.name}"):
+                    with st.form(f"activity:{st.session_state.trip_instance}:{a.id}:{trip.revision}"):
+                        importance = st.slider("Importance", 1, 10, a.importance_score)
+                        must_do = st.checkbox("Must-do", value=a.priority == Priority.MUST_DO)
+                        priority = st.selectbox("Other priority", ["important", "flexible", "optional"],
+                            index=["important", "flexible", "optional"].index(a.priority.value if a.priority != Priority.MUST_DO else "important"))
+                        locked = st.checkbox("Lock activity", value=a.locked)
+                        booked = st.checkbox("Booked (user-provided)", value=a.booked)
+                        paid = st.checkbox("Paid (user-provided)", value=a.paid)
+                        fixed = st.checkbox("Fixed time", value=a.fixed_time)
+                        movable = st.checkbox("Movable", value=a.movable)
+                        across = st.checkbox("Can move to another day", value=a.movable_to_other_day)
+                        removable = st.checkbox("Removable", value=a.removable)
+                        reason = st.text_input("Why this matters", value=a.reason)
+                        status = st.selectbox("Activity status", [s.value for s in ActivityStatus],
+                                              index=list(ActivityStatus).index(a.state))
+                        if st.form_submit_button("Save activity"):
+                            if status == "current" and any(x.state == ActivityStatus.CURRENT and x.id != a.id for x in trip.itinerary):
+                                st.error("Finish the current activity before starting another.")
+                            else:
+                                a.importance_score = importance
+                                a.priority = Priority.MUST_DO if must_do else Priority(priority)
+                                trip.intent.must_do_place_ids = [pid for pid in trip.intent.must_do_place_ids if pid != a.place_id]
+                                if must_do:
+                                    trip.intent.must_do_place_ids.append(a.place_id)
+                                a.locked, a.booked, a.paid, a.fixed_time = locked, booked, paid, fixed
+                                a.movable, a.movable_to_other_day = movable, across
+                                a.removable, a.reason, a.state = removable and not must_do, reason, ActivityStatus(status)
+                                trip.revision += 1
+                                record_feedback(taste, Feedback(f"activity:{a.id}", "edited", context={"activity_id": a.id}))
+                                st.rerun()
+            active = [a for a in activities if a.state not in {ActivityStatus.CANCELLED, ActivityStatus.SKIPPED}]
+            route = None
+            if show_routes and not st.session_state.demo and len(active) >= 2:
+                try:
+                    route = load_route(tuple((a.lat, a.lon) for a in active))
+                    if route:
+                        st.write(f"Walking: {format_distance(route['distance_m'])} · {format_duration(route['duration_s'])}")
+                    else:
+                        st.caption("No walking route returned.")
+                except Exception:
+                    st.warning("Walking route unavailable; itinerary is retained.")
+            if show_maps and active:
+                day_map = folium.Map(location=[active[0].lat, active[0].lon], zoom_start=13)
+                for index, a in enumerate(active, 1):
+                    folium.Marker([a.lat, a.lon], tooltip=f"{index}. {escape(a.name)}",
+                                  popup=f"{escape(a.start_time)} · {escape(a.name)}").add_to(day_map)
+                if route:
+                    folium.PolyLine(route["route_points"]).add_to(day_map)
+                day_map.fit_bounds([[a.lat, a.lon] for a in active])
+                st_folium(day_map, height=350, returned_objects=[], key=f"map:{day}:{trip.revision}")
+    with st.expander("Learning evidence (session only)"):
+        st.json(taste.evidence)
 
 
-            # ==================================================
-            # סיכום היום
-            # ==================================================
-
-            if walking_route:
-
-                st.divider()
-
-                st.write(
-                    "🚶 **סה״כ הליכה בין "
-                    "הפעילויות:** "
-                    f"{format_distance(walking_route['distance_m'])}"
-                )
-
-                st.write(
-                    "⏱️ **זמן הליכה מצטבר:** "
-                    f"{format_duration(walking_route['duration_s'])}"
-                )
-
-
-            # ==================================================
-            # מפה
-            # ==================================================
-
-            st.write(
-                "### 🗺️ מסלול היום"
-            )
-
-
-            day_map = create_day_map(
-                activities,
-                walking_route
-            )
-
-
-            if day_map:
-
-                st_folium(
-                    day_map,
-                    width=700,
-                    height=500,
-                    returned_objects=[]
-                )
+if __name__ == "__main__":
+    main()
