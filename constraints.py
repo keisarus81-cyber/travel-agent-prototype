@@ -1,7 +1,7 @@
 """Hard constraints and patch application shared by scoring and execution."""
 from copy import deepcopy
 
-from planning import distance_km, minutes
+from planning import distance_km, estimated_walking_minutes, minutes
 from trip_models import Action, ActivityStatus, Candidate, DecisionContext, Priority, Relation
 
 
@@ -57,8 +57,25 @@ def schedule_errors(trip):
     for day in range(1, trip.intent.number_of_days+1):
         ordered = sorted((a for a in active if a.day == day), key=lambda a: a.start_time)
         for a, b in zip(ordered, ordered[1:]):
-            if minutes(a.start_time)+a.duration > minutes(b.start_time):
+            available = minutes(b.start_time) - minutes(a.start_time) - a.duration
+            if available < 0:
                 errors.append(f"Activities overlap: {a.id}, {b.id}")
+                continue
+            # Only forecast transfers to upcoming activities. Historical and
+            # completed legs cannot be reconstructed from scheduled times.
+            if (a.state not in {ActivityStatus.PLANNED, ActivityStatus.CURRENT}
+                    or b.state != ActivityStatus.PLANNED
+                    or day < trip.current_day
+                    or (day == trip.current_day and minutes(b.start_time) < minutes(trip.current_time))):
+                continue
+            try:
+                required = estimated_walking_minutes((a.lat, a.lon), (b.lat, b.lon))
+            except (ValueError, TypeError):
+                errors.append(f"Invalid walking coordinates: {a.id}, {b.id}")
+                continue
+            if available < required:
+                errors.append(f"Insufficient estimated walking time: {a.id} -> {b.id}; "
+                              f"available {available} min, estimated {required} min")
     return errors
 
 
@@ -78,6 +95,7 @@ def validate_candidate(context: DecisionContext, candidate: Candidate) -> list[s
             errors.append("KEEP cannot contain changes")
         if context.event.event_type == "closure":
             errors.append("Keeping a confirmed closed activity is infeasible")
+        errors.extend(schedule_errors(context.trip))
         return errors
     changes = candidate.proposed_changes
     ids = [c.activity_id for c in changes]

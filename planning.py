@@ -12,6 +12,21 @@ def distance_km(a, b):
     return 6371 * 2 * math.asin(min(1, math.sqrt(h)))
 
 
+# Draft walking estimate, not a measured street route. The multiplier and
+# walking speed are prototype assumptions, not facts about an individual user.
+WALKING_SPEED_KMH = 4.0
+WALKING_DISTANCE_FACTOR = 1.25
+
+
+def estimated_walking_minutes(a, b) -> int:
+    """Round up an estimated walking time; no network or AI requests."""
+    for lat, lon in (a, b):
+        if not (math.isfinite(lat) and math.isfinite(lon)
+                and -90 <= lat <= 90 and -180 <= lon <= 180):
+            raise ValueError("Invalid walking coordinates")
+    return math.ceil(distance_km(a, b) * WALKING_DISTANCE_FACTOR * 60 / WALKING_SPEED_KMH)
+
+
 def minutes(value: str) -> int:
     if not isinstance(value, str) or len(value) != 5 or value[2] != ":":
         raise ValueError("Time must use HH:MM")
@@ -64,10 +79,18 @@ def create_initial_trip(intent: TripIntent, taste: TasteProfile, places: dict[st
     activities = []
     for day in range(1, intent.number_of_days + 1):
         previous = center
+        previous_activity = None
         for slot in slots:
             if not pool:
                 break
-            selected = min(pool, key=lambda p: (p.id not in must,
+            reachable = pool
+            if previous_activity is not None:
+                available = minutes(slot) - minutes(previous_activity.start_time) - previous_activity.duration
+                reachable = [p for p in pool if estimated_walking_minutes(previous, (p.lat, p.lon)) <= available]
+            if not reachable:
+                # Leave this slot free rather than silently schedule an impossible transfer.
+                continue
+            selected = min(reachable, key=lambda p: (p.id not in must,
                            bool(interests) and p.category not in interests,
                            distance_km(previous, (p.lat, p.lon)), p.id))
             pool.remove(selected)
@@ -80,8 +103,12 @@ def create_initial_trip(intent: TripIntent, taste: TasteProfile, places: dict[st
                 removable=not important,
                 reason="User must-do" if important else "Preferences and geographic proximity"))
             previous = (selected.lat, selected.lon)
+            previous_activity = activities[-1]
     if not activities:
         raise ValueError("No usable places remain")
+    if not must <= {a.place_id for a in activities}:
+        raise ValueError("Local planner could not fit all must-do places into reachable slots. "
+                         "Try more days or a different pace.")
     return TripState(intent, activities, current_location=center)
 
 
